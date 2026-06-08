@@ -1,0 +1,119 @@
+# Example deployment of the Scaleway KMS Vault auto-unsealer.
+#
+# This is a reference manifest; adjust namespace, image, region, key id, and
+# the Vault address to your environment (e.g. template it from your own
+# configuration-management tooling).
+#
+# Prerequisites:
+#   - A Scaleway Key Manager key (the KEK).
+#   - A Scaleway API key (access/secret) whose IAM policy permits
+#     KeyManager encrypt/decrypt on that key, stored in the Secret below.
+#   - Vault reachable at VAULT_ADDR (here, the in-cluster Service).
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vault-unsealer
+  namespace: vault
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vault-unsealer
+  namespace: vault
+rules:
+  # Create the state Secret the first time (cannot be name-restricted).
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  # Read/update only the unsealer's own state Secret thereafter.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["vault-unseal-keys"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vault-unsealer
+  namespace: vault
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-unsealer
+subjects:
+  - kind: ServiceAccount
+    name: vault-unsealer
+    namespace: vault
+---
+# Scaleway API credentials for KMS encrypt/decrypt. Source these from your
+# own secrets manager; never commit real values.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: scaleway-kms-creds
+  namespace: vault
+type: Opaque
+stringData:
+  SCW_ACCESS_KEY: REPLACE_ME
+  SCW_SECRET_KEY: REPLACE_ME
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault-unsealer
+  namespace: vault
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vault-unsealer
+  template:
+    metadata:
+      labels:
+        app: vault-unsealer
+    spec:
+      serviceAccountName: vault-unsealer
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: unsealer
+          image: ghcr.io/rjboezeman/scaleway-vault-unsealer:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef:
+                name: scaleway-kms-creds
+          env:
+            - name: VAULT_ADDR
+              value: "http://vault-active.vault.svc:8200"
+            - name: SCW_DEFAULT_REGION
+              value: "fr-par"
+            - name: SCW_DEFAULT_PROJECT_ID
+              value: "REPLACE_ME"
+            - name: SCW_KMS_KEY_ID
+              value: "REPLACE_ME"
+            - name: UNSEAL_SHARES
+              value: "1"
+            - name: UNSEAL_THRESHOLD
+              value: "1"
+            - name: POLL_INTERVAL
+              value: "10s"
+            - name: STORE_BACKEND
+              value: "kube"
+            - name: STORE_NAMESPACE
+              value: "vault"
+            - name: STORE_SECRET_NAME
+              value: "vault-unseal-keys"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
