@@ -1,6 +1,6 @@
 module github.com/rjboezeman/scaleway_kms_integration
 
-go 1.24.0
+go 1.26.0
 
 require (
 	github.com/hashicorp/go-kms-wrapping/v2 v2.0.23
