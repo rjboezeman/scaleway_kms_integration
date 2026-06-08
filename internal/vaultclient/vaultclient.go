@@ -12,7 +12,8 @@ import (
 
 // Client talks to a single Vault server.
 type Client struct {
-	api *vaultapi.Client
+	api  *vaultapi.Client
+	addr string
 }
 
 // Status is the subset of Vault's seal state the unsealer reconciles against.
@@ -43,8 +44,11 @@ func New(addr string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vault client: %w", err)
 	}
-	return &Client{api: api}, nil
+	return &Client{api: api, addr: cfg.Address}, nil
 }
+
+// Addr returns the Vault address this client targets.
+func (c *Client) Addr() string { return c.addr }
 
 // Status reports whether Vault is initialized and sealed.
 func (c *Client) Status(ctx context.Context) (Status, error) {

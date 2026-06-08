@@ -1,7 +1,12 @@
-// Package unsealer reconciles a Vault server towards "unsealed": it
+// Package unsealer reconciles one or more Vault servers towards "unsealed": it
 // initializes a fresh Vault (wrapping the resulting unseal material with
 // Scaleway KMS and persisting it), and unseals a sealed-but-initialized Vault
 // by unwrapping that material on demand.
+//
+// For an HA Raft cluster it is given every node's address. Exactly one node —
+// the first (bootstrap) target — is ever initialized; the rest join the cluster
+// via Vault's retry_join and are only unsealed once they report initialized.
+// This keeps init single-writer and avoids Raft split-brain.
 package unsealer
 
 import (
@@ -25,19 +30,20 @@ type Config struct {
 	PollInterval time.Duration
 }
 
-// Unsealer wires together a Vault client, the Scaleway KMS wrapper, and a
-// persistence store.
+// Unsealer wires together one or more Vault clients, the Scaleway KMS wrapper,
+// and a persistence store. targets[0] is the bootstrap node (the only one ever
+// initialized).
 type Unsealer struct {
-	vault *vaultclient.Client
-	kms   *scalewaykms.Wrapper
-	store store.Store
-	cfg   Config
-	log   *slog.Logger
+	targets []*vaultclient.Client
+	kms     *scalewaykms.Wrapper
+	store   store.Store
+	cfg     Config
+	log     *slog.Logger
 }
 
-// New constructs an Unsealer.
-func New(vault *vaultclient.Client, kms *scalewaykms.Wrapper, st store.Store, cfg Config, log *slog.Logger) *Unsealer {
-	return &Unsealer{vault: vault, kms: kms, store: st, cfg: cfg, log: log}
+// New constructs an Unsealer. The first target is the bootstrap node.
+func New(targets []*vaultclient.Client, kms *scalewaykms.Wrapper, st store.Store, cfg Config, log *slog.Logger) *Unsealer {
+	return &Unsealer{targets: targets, kms: kms, store: st, cfg: cfg, log: log}
 }
 
 // Run reconciles once immediately, then on every tick until ctx is cancelled.
@@ -59,23 +65,46 @@ func (u *Unsealer) Run(ctx context.Context) error {
 	}
 }
 
+// reconcile sweeps every target once. Errors are collected per-node and logged
+// so one unreachable node doesn't stop the others; the first error is returned
+// to surface trouble without aborting the sweep.
 func (u *Unsealer) reconcile(ctx context.Context) error {
-	st, err := u.vault.Status(ctx)
+	var firstErr error
+	for i, c := range u.targets {
+		if err := u.reconcileOne(ctx, c, i == 0); err != nil {
+			u.log.Error("reconcile failed", "addr", c.Addr(), "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (u *Unsealer) reconcileOne(ctx context.Context, c *vaultclient.Client, bootstrap bool) error {
+	st, err := c.Status(ctx)
 	if err != nil {
 		return err
 	}
 	switch {
 	case !st.Initialized:
-		return u.initialize(ctx)
+		if bootstrap {
+			return u.initialize(ctx, c)
+		}
+		// A follower that hasn't joined the Raft cluster yet (retry_join is still
+		// in progress). Leave it alone; it will report initialized once joined,
+		// and we unseal it then. Initializing it here would fork the cluster.
+		u.log.Info("waiting for node to join the cluster", "addr", c.Addr())
+		return nil
 	case st.Sealed:
-		u.log.Info("vault is sealed, unsealing")
-		return u.unseal(ctx)
+		u.log.Info("node is sealed, unsealing", "addr", c.Addr())
+		return u.unseal(ctx, c)
 	default:
 		return nil
 	}
 }
 
-func (u *Unsealer) initialize(ctx context.Context) error {
+func (u *Unsealer) initialize(ctx context.Context, c *vaultclient.Client) error {
 	// If material already exists, an uninitialized Vault means a fresh/replaced
 	// backend whose state won't match our keys. Refuse to clobber and surface
 	// it for an operator rather than minting a second, conflicting root.
@@ -85,8 +114,8 @@ func (u *Unsealer) initialize(ctx context.Context) error {
 		return fmt.Errorf("checking store before init: %w", err)
 	}
 
-	u.log.Info("initializing vault", "shares", u.cfg.Shares, "threshold", u.cfg.Threshold)
-	res, err := u.vault.Init(ctx, u.cfg.Shares, u.cfg.Threshold)
+	u.log.Info("initializing vault", "addr", c.Addr(), "shares", u.cfg.Shares, "threshold", u.cfg.Threshold)
+	res, err := c.Init(ctx, u.cfg.Shares, u.cfg.Threshold)
 	if err != nil {
 		return err
 	}
@@ -108,12 +137,12 @@ func (u *Unsealer) initialize(ctx context.Context) error {
 	if err := u.store.Save(ctx, doc); err != nil {
 		return fmt.Errorf("persisting unseal material: %w", err)
 	}
-	u.log.Info("vault initialized; unseal material wrapped and persisted")
+	u.log.Info("vault initialized; unseal material wrapped and persisted", "addr", c.Addr())
 
-	return u.unsealWithDoc(ctx, doc)
+	return u.unsealWithDoc(ctx, c, doc)
 }
 
-func (u *Unsealer) unseal(ctx context.Context) error {
+func (u *Unsealer) unseal(ctx context.Context, c *vaultclient.Client) error {
 	doc, err := u.store.Load(ctx)
 	if errors.Is(err, store.ErrNotFound) {
 		return errors.New("vault is sealed but no stored unseal material is available")
@@ -121,21 +150,21 @@ func (u *Unsealer) unseal(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return u.unsealWithDoc(ctx, doc)
+	return u.unsealWithDoc(ctx, c, doc)
 }
 
-func (u *Unsealer) unsealWithDoc(ctx context.Context, doc *store.Document) error {
+func (u *Unsealer) unsealWithDoc(ctx context.Context, c *vaultclient.Client, doc *store.Document) error {
 	for i, b := range doc.UnsealKeys {
 		share, err := u.kms.Decrypt(ctx, fromStoreBlob(b))
 		if err != nil {
 			return fmt.Errorf("unwrapping unseal key share %d: %w", i, err)
 		}
-		sealed, err := u.vault.Unseal(ctx, string(share))
+		sealed, err := c.Unseal(ctx, string(share))
 		if err != nil {
 			return fmt.Errorf("submitting unseal key share %d: %w", i, err)
 		}
 		if !sealed {
-			u.log.Info("vault unsealed")
+			u.log.Info("node unsealed", "addr", c.Addr())
 			return nil
 		}
 	}

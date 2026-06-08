@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -49,9 +50,20 @@ func main() {
 }
 
 func run(ctx context.Context, log *slog.Logger) error {
-	vault, err := vaultclient.New(os.Getenv("VAULT_ADDR"))
-	if err != nil {
-		return err
+	// One target per Vault node. VAULT_UNSEAL_ADDRS (comma-separated) lists every
+	// HA pod; the first is the bootstrap node (the only one ever initialized).
+	// Falls back to VAULT_ADDR for a single-node deployment.
+	addrs := splitNonEmpty(envOr("VAULT_UNSEAL_ADDRS", os.Getenv("VAULT_ADDR")))
+	if len(addrs) == 0 {
+		return fmt.Errorf("set VAULT_ADDR or VAULT_UNSEAL_ADDRS")
+	}
+	targets := make([]*vaultclient.Client, 0, len(addrs))
+	for _, addr := range addrs {
+		c, err := vaultclient.New(addr)
+		if err != nil {
+			return err
+		}
+		targets = append(targets, c)
 	}
 
 	kms := scalewaykms.NewWrapper()
@@ -78,8 +90,9 @@ func run(ctx context.Context, log *slog.Logger) error {
 		"shares", cfg.Shares,
 		"threshold", cfg.Threshold,
 		"store", envOr("STORE_BACKEND", "kube"),
+		"targets", len(targets),
 	)
-	return unsealer.New(vault, kms, st, cfg, log).Run(ctx)
+	return unsealer.New(targets, kms, st, cfg, log).Run(ctx)
 }
 
 func buildStore(log *slog.Logger) (store.Store, error) {
@@ -101,6 +114,18 @@ func buildStore(log *slog.Logger) (store.Store, error) {
 	default:
 		return nil, fmt.Errorf("unknown STORE_BACKEND %q (want \"kube\" or \"file\")", backend)
 	}
+}
+
+// splitNonEmpty splits a comma-separated list, trimming spaces and dropping
+// empty entries.
+func splitNonEmpty(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func envOr(key, def string) string {

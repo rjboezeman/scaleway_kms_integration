@@ -63,7 +63,8 @@ The `unsealer` command is configured entirely through environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
-| `VAULT_ADDR` | — | Vault address. Standard `VAULT_*` TLS vars are honoured. |
+| `VAULT_ADDR` | — | Vault address (single node). Standard `VAULT_*` TLS vars are honoured. |
+| `VAULT_UNSEAL_ADDRS` | — | Comma-separated address of every node in an HA Raft cluster. The first is the bootstrap node (the only one initialized); the rest join via `retry_join` and are unsealed once joined. Overrides `VAULT_ADDR` when set. |
 | `SCW_ACCESS_KEY` | — | Scaleway API access key. |
 | `SCW_SECRET_KEY` | — | Scaleway API secret key. |
 | `SCW_KMS_KEY_ID` | — | **Required.** Scaleway Key Manager key id (the KEK). |
